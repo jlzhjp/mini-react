@@ -1,7 +1,17 @@
-import { createDom } from "./dom";
+import { createDom, updateDom } from "./dom";
 import type { ElementType, Props, VDomElement } from "./vdom";
 
+export type EffectTag = "PLACEMENT" | "UPDATE" | "DELETION";
+
+export type Action<State> = State | ((prevState: State) => State);
+
+type StateHook<State> = {
+  state: State;
+  queue: Action<State>[];
+};
+
 export type Fiber = {
+  // string (HTML element) / Function / "ROOT" / Text
   type: ElementType | "ROOT" | "TEXT_ELEMENT";
   props: Props;
   dom: Node | null;
@@ -11,7 +21,9 @@ export type Fiber = {
   sibling: Fiber | null;
 
   alternate: Fiber | null;
-  effectTag?: "PLACEMENT" | "UPDATE" | "DELETION";
+  effectTag?: EffectTag;
+
+  hooks?: StateHook<any>[];
 };
 
 export type RootFiber = Fiber & {
@@ -21,6 +33,11 @@ export type RootFiber = Fiber & {
 
 let nextUnitOfWork: Fiber | null = null;
 let wipRoot: RootFiber | null = null;
+let currentRoot: RootFiber | null = null;
+let deletions: Fiber[] = [];
+
+let wipFiber: Fiber | null = null;
+let hookIndex = 0;
 
 export function render(element: VDomElement, container: HTMLElement) {
   wipRoot = {
@@ -32,9 +49,10 @@ export function render(element: VDomElement, container: HTMLElement) {
     parent: null,
     child: null,
     sibling: null,
-    alternate: null,
+    alternate: currentRoot,
   };
 
+  deletions = [];
   nextUnitOfWork = wipRoot;
 }
 
@@ -55,14 +73,21 @@ function workLoop(deadline: IdleDeadline) {
 
 requestIdleCallback(workLoop);
 
+/**
+ * Do a unit of work
+ * @param fiber unitOfWork
+ * @returns nextUnitOfWork
+ */
 function performUnitOfWork(fiber: Fiber): Fiber | null {
-  if (!fiber.dom) {
-    fiber.dom = createDom(fiber);
+  const isFunctionComponent = typeof fiber.type === "function";
+
+  if (isFunctionComponent) {
+    updateFunctionComponent(fiber);
+  } else {
+    updateHostComponent(fiber);
   }
 
-  const elements = fiber.props.children ?? [];
-  reconcileChildren(fiber, elements);
-
+  // if current fiber has child, process the child next
   if (fiber.child) {
     return fiber.child;
   }
@@ -70,55 +95,137 @@ function performUnitOfWork(fiber: Fiber): Fiber | null {
   let nextFiber: Fiber | null = fiber;
 
   while (nextFiber) {
+    // if current fiber has next sibling, process the sibling next
     if (nextFiber.sibling) {
       return nextFiber.sibling;
     }
 
+    // if there is not sibling, return to parent, find the parent's sibling
     nextFiber = nextFiber.parent;
   }
 
   return null;
 }
 
+function updateFunctionComponent(fiber: Fiber) {
+  wipFiber = fiber;
+  hookIndex = 0;
+  wipFiber.hooks = [];
+
+  const component = fiber.type as (props: Props) => VDomElement;
+  const child = component(fiber.props);
+
+  reconcileChildren(fiber, [child]);
+}
+
+function updateHostComponent(fiber: Fiber) {
+  if (!fiber.dom) {
+    fiber.dom = createDom(fiber);
+  }
+
+  const elements = fiber.props.children ?? [];
+
+  reconcileChildren(fiber, elements);
+}
+
+/**
+ * Create the link list like structure
+ * @param parentFiber
+ * @param elements
+ */
 function reconcileChildren(parentFiber: Fiber, elements: VDomElement[]) {
+  let index = 0;
+  let oldFiber = parentFiber.alternate?.child ?? null;
   let previousSibling: Fiber | null = null;
 
-  elements.forEach((element, index) => {
-    const newFiber: Fiber = {
-      type: element.type,
-      props: element.props,
-      dom: null,
+  while (index < elements.length || oldFiber) {
+    const element = elements[index];
 
-      parent: parentFiber,
-      child: null,
-      sibling: null,
+    let newFiber: Fiber | null = null;
 
-      alternate: null,
-      effectTag: "PLACEMENT",
-    };
+    const sameType = oldFiber != null && element != null && element.type === oldFiber.type;
+
+    if (sameType && oldFiber && element) {
+      newFiber = {
+        type: oldFiber.type,
+        props: element.props,
+        dom: oldFiber.dom,
+
+        parent: parentFiber,
+        child: null,
+        sibling: null,
+        alternate: oldFiber,
+        effectTag: "UPDATE",
+      };
+    }
+
+    if (!sameType && element) {
+      newFiber = {
+        type: element.type,
+        props: element.props,
+        dom: null,
+
+        parent: parentFiber,
+        child: null,
+        sibling: null,
+
+        alternate: null,
+        effectTag: "PLACEMENT",
+      };
+    }
+
+    if (!sameType && oldFiber) {
+      oldFiber.effectTag = "DELETION";
+      deletions.push(oldFiber);
+    }
+
+    if (oldFiber) {
+      oldFiber = oldFiber.sibling;
+    }
 
     if (index === 0) {
       parentFiber.child = newFiber;
-    } else if (previousSibling) {
+    } else if (previousSibling && newFiber) {
       previousSibling.sibling = newFiber;
     }
 
-    previousSibling = newFiber;
-  });
+    if (newFiber) {
+      previousSibling = newFiber;
+    }
+
+    index++;
+  }
 }
 
 function commitRoot() {
+  deletions.forEach(commitWork);
+
   if (wipRoot?.child) {
     commitWork(wipRoot.child);
   }
 
+  currentRoot = wipRoot;
   wipRoot = null;
 }
 
 function commitWork(fiber: Fiber | null) {
   if (!fiber) return;
 
-  const domParent = findDomParent(fiber);
+  const domParentFiber = findDomParent(fiber);
+  const domParent = domParentFiber.dom;
+
+  if (!domParent) {
+    throw new Error("Cannot find parent DOM node");
+  }
+
+  if (fiber.effectTag === "PLACEMENT" && fiber.dom) {
+    domParent.appendChild(fiber.dom);
+  } else if (fiber.effectTag === "UPDATE" && fiber.dom && fiber.alternate) {
+    updateDom(fiber.dom, fiber.alternate.props, fiber.props);
+  } else if (fiber.effectTag === "DELETION") {
+    commitDeletion(fiber, domParent);
+    return;
+  }
 
   if (fiber.effectTag === "PLACEMENT" && fiber.dom) {
     domParent.appendChild(fiber.dom);
@@ -128,16 +235,73 @@ function commitWork(fiber: Fiber | null) {
   commitWork(fiber.sibling);
 }
 
-function findDomParent(fiber: Fiber): Node {
+function commitDeletion(fiber: Fiber, domParent: Node) {
+  if (fiber.dom) {
+    domParent.removeChild(fiber.dom);
+    return;
+  }
+
+  if (fiber.child) {
+    commitDeletion(fiber.child, domParent);
+  }
+}
+
+function findDomParent(fiber: Fiber): Fiber {
   let parent = fiber.parent;
 
   while (parent && !parent.dom) {
     parent = parent.parent;
   }
 
-  if (!parent?.dom) {
+  if (!parent) {
     throw new Error("Cannot find parent DOM node.");
   }
 
-  return parent.dom;
+  return parent;
+}
+
+export function useState<State>(initialState: State): [State, (action: Action<State>) => void] {
+  if (!wipFiber) {
+    throw new Error("useState must be called inside a function component");
+  }
+
+  const oldHook = wipFiber.alternate?.hooks?.[hookIndex] as StateHook<State> | undefined;
+
+  const hook: StateHook<State> = {
+    state: oldHook ? oldHook.state : initialState,
+    queue: [],
+  };
+
+  const actions = oldHook?.queue ?? [];
+
+  actions.forEach((action) => {
+    hook.state =
+      typeof action === "function" ? (action as (prevState: State) => State)(hook.state) : action;
+  });
+
+  const setState = (action: Action<State>) => {
+    hook.queue.push(action);
+
+    if (!currentRoot) {
+      return;
+    }
+
+    wipRoot = {
+      type: "ROOT",
+      dom: currentRoot.dom,
+      props: currentRoot.props,
+      parent: null,
+      child: null,
+      sibling: null,
+      alternate: currentRoot,
+    };
+
+    nextUnitOfWork = wipRoot;
+    deletions = [];
+  };
+
+  wipFiber.hooks?.push(hook);
+  hookIndex++;
+
+  return [hook.state, setState];
 }
