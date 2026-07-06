@@ -2,21 +2,33 @@ import { MiniReact } from "./mini-react";
 
 function Counter() {
   const [count, setCount] = MiniReact.useState(0);
+  const [visible, setVisible] = MiniReact.useState(true);
 
-  return (
-    <div id="counter">
-      <h1>Count: {count}</h1>
-      <button onClick={() => setCount((value) => value + 1)}>+1</button>
-      <button onClick={() => setCount((value) => value - 1)}>-1</button>
-    </div>
-  );
-}
+  MiniReact.useEffect(() => {
+    console.log("effect with empty deps");
 
-function App() {
+    return () => {
+      console.log("cleanup empty deps");
+    };
+  }, []);
+
+  MiniReact.useEffect(() => {
+    console.log("effect count:", count);
+
+    return () => {
+      console.log("cleanup count:", count);
+    };
+  }, [count]);
+
   return (
     <div>
-      <h1>Mini React Workshop</h1>
-      <Counter />
+      <h1>Mini React useEffect</h1>
+
+      {visible ? <p>Count: {count}</p> : null}
+
+      <button onClick={() => setCount((value) => value + 1)}>+1</button>
+
+      <button onClick={() => setVisible((value) => !value)}>Toggle Count Text</button>
     </div>
   );
 }
@@ -27,4 +39,4 @@ if (!container) {
   throw new Error("Root container not found.");
 }
 
-MiniReact.render(<App />, container);
+MiniReact.render(<Counter />, container);

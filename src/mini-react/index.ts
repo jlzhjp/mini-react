@@ -1,8 +1,9 @@
 import { createElement } from "./vdom";
-import { render, useState } from "./fiber";
+import { render, useEffect, useState } from "./fiber";
 
 export const MiniReact = {
   createElement,
   render,
   useState,
+  useEffect,
 };

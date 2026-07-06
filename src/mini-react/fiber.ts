@@ -6,9 +6,22 @@ export type EffectTag = "PLACEMENT" | "UPDATE" | "DELETION";
 export type Action<State> = State | ((prevState: State) => State);
 
 type StateHook<State> = {
+  tag: "state";
   state: State;
   queue: Action<State>[];
 };
+
+export type EffectCallback = () => void | (() => void);
+
+export type EffectHook = {
+  tag: "effect";
+  effect: EffectCallback;
+  deps?: unknown[];
+  cleanup?: () => void;
+  hasChanged: boolean;
+};
+
+export type Hook<State = unknown> = StateHook<State> | EffectHook;
 
 export type Fiber = {
   // string (HTML element) / Function / "ROOT" / Text
@@ -23,7 +36,7 @@ export type Fiber = {
   alternate: Fiber | null;
   effectTag?: EffectTag;
 
-  hooks?: StateHook<any>[];
+  hooks?: Hook[];
 };
 
 export type RootFiber = Fiber & {
@@ -39,6 +52,8 @@ let deletions: Fiber[] = [];
 let wipFiber: Fiber | null = null;
 let hookIndex = 0;
 
+let pendingEffectHooks: EffectHook[] = [];
+
 export function render(element: VDomElement, container: HTMLElement) {
   wipRoot = {
     type: "ROOT",
@@ -53,6 +68,7 @@ export function render(element: VDomElement, container: HTMLElement) {
   };
 
   deletions = [];
+  pendingEffectHooks = [];
   nextUnitOfWork = wipRoot;
 }
 
@@ -206,6 +222,8 @@ function commitRoot() {
 
   currentRoot = wipRoot;
   wipRoot = null;
+
+  flushEffects();
 }
 
 function commitWork(fiber: Fiber | null) {
@@ -231,18 +249,25 @@ function commitWork(fiber: Fiber | null) {
     domParent.appendChild(fiber.dom);
   }
 
+  collectEffectHooks(fiber);
+
   commitWork(fiber.child);
   commitWork(fiber.sibling);
 }
 
 function commitDeletion(fiber: Fiber, domParent: Node) {
+  collectUnmountEffects(fiber);
+  removeDomNode(fiber, domParent);
+}
+
+function removeDomNode(fiber: Fiber, domParent: Node) {
   if (fiber.dom) {
     domParent.removeChild(fiber.dom);
     return;
   }
 
   if (fiber.child) {
-    commitDeletion(fiber.child, domParent);
+    removeDomNode(fiber.child, domParent);
   }
 }
 
@@ -260,6 +285,50 @@ function findDomParent(fiber: Fiber): Fiber {
   return parent;
 }
 
+function collectEffectHooks(fiber: Fiber) {
+  if (!fiber.hooks) return;
+
+  fiber.hooks.forEach((hook) => {
+    if (hook.tag === "effect" && hook.hasChanged) {
+      pendingEffectHooks.push(hook);
+    }
+  });
+}
+
+function collectUnmountEffects(fiber: Fiber) {
+  if (fiber.hooks) {
+    fiber.hooks.forEach((hook) => {
+      if (hook.tag === "effect" && hook.cleanup) {
+        hook.cleanup();
+      }
+    });
+  }
+
+  if (fiber.child) {
+    collectUnmountEffects(fiber.child);
+  }
+
+  if (fiber.sibling) {
+    collectUnmountEffects(fiber.sibling);
+  }
+}
+
+function flushEffects() {
+  pendingEffectHooks.forEach((hook) => {
+    if (hook.cleanup) {
+      hook.cleanup();
+    }
+
+    const cleanup = hook.effect();
+
+    if (typeof cleanup === "function") {
+      hook.cleanup = cleanup;
+    } else {
+      hook.cleanup = undefined;
+    }
+  });
+}
+
 export function useState<State>(initialState: State): [State, (action: Action<State>) => void] {
   if (!wipFiber) {
     throw new Error("useState must be called inside a function component");
@@ -268,6 +337,7 @@ export function useState<State>(initialState: State): [State, (action: Action<St
   const oldHook = wipFiber.alternate?.hooks?.[hookIndex] as StateHook<State> | undefined;
 
   const hook: StateHook<State> = {
+    tag: "state",
     state: oldHook ? oldHook.state : initialState,
     queue: [],
   };
@@ -304,4 +374,43 @@ export function useState<State>(initialState: State): [State, (action: Action<St
   hookIndex++;
 
   return [hook.state, setState];
+}
+
+export function useEffect(effect: EffectCallback, deps?: unknown[]) {
+  if (!wipFiber) {
+    throw new Error("useEffect must be called inside a function component.");
+  }
+
+  const oldHook = wipFiber.alternate?.hooks?.[hookIndex] as EffectHook | undefined;
+
+  const hasChanged = shouldRunEffect(oldHook?.deps, deps);
+
+  const hook: EffectHook = {
+    tag: "effect",
+    effect,
+    deps,
+    cleanup: oldHook?.cleanup,
+    hasChanged,
+  };
+
+  wipFiber.hooks?.push(hook);
+  hookIndex++;
+}
+
+function shouldRunEffect(prevDeps?: unknown[], nextDeps?: unknown[]) {
+  if (!prevDeps) {
+    return true;
+  }
+
+  if (!nextDeps) {
+    return true;
+  }
+
+  if (prevDeps.length !== nextDeps.length) {
+    return true;
+  }
+
+  return nextDeps.some((dep, index) => {
+    return !Object.is(dep, prevDeps[index]);
+  });
 }
